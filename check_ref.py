@@ -1,19 +1,13 @@
-"""Reference checker: extract references from a PDF, validate them against
-academic databases, and audit the cited author lists.
-
-Each reference gets one verdict:
-    verified         found in a database, every cited author matches
-    has_issues       found, but a cited author is not on the paper, the DOI /
-                     arXiv id points to a different paper, or it was retracted
-    not_found        looks like a paper but no database knows it
-    url_ref          web reference (blog, docs, news), not an academic paper
-    parser_artifact  extraction artifact ("Accessed: ...")
+"""Reference checker: extracts references from a PDF, validates them against
+academic databases, and audits the cited author lists.
 """
 from __future__ import annotations
 
 import json
 import re
+import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -31,14 +25,13 @@ def db_path(name: str) -> Path | None:
     return p if p.exists() else None
 
 
-# ---------- name matching ----------
-
 _PARTICLES = {"van", "von", "der", "den", "de", "del", "della", "di", "da", "dos",
               "das", "du", "la", "le", "al", "el", "ben", "bin", "ibn", "ter", "ten"}
 _SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
 _ORGS = {"openai", "meta", "google", "deepmind", "anthropic", "microsoft", "alibaba",
          "baidu", "tencent", "nvidia", "apple", "darpa", "ftc", "nasa", "nist", "ieee",
          "acm", "who", "oecd", "unesco"}
+
 # Letters NFKD does not decompose to ASCII.
 _TRANSLIT = str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
                            "ð": "d", "þ": "th", "ß": "ss", "æ": "ae", "Æ": "Ae",
@@ -87,15 +80,15 @@ def _firsts_compatible(a: list[str], b: list[str]) -> bool:
     full_b = [t for t in b if len(t) > 1]
     if full_a and full_b:  # "Ming-Wei" == "Mingwei"; "Gyudong" != "Gihyuk"
         return bool(set(full_a) & set(full_b)) or "".join(full_a) == "".join(full_b)
-    return bool({t[0] for t in a} & {t[0] for t in b})
+    return a[0][0] == b[0][0]  # initial of the first given name
 
 
 def _name_match(cited: str, found: list[str]) -> bool:
-    """Same surname and compatible first names / initials, or the same
+    """Same surname and compatible first names/initials, or the same
     tokens in another order ("Wang Xiaogang" / "Xiaogang Wang")."""
     cited_parses = _parses(cited)
-    if not cited_parses:
-        return True  # nothing comparable, e.g. a non-Latin script
+    if not cited_parses:  # e.g. non-Latin script: only an exact match counts
+        return cited.strip() in {n.strip() for n in found}
     cited_set = set(_tokens(cited))
     for name in found:
         if len(cited_set) >= 2 and cited_set == set(_tokens(name)):
@@ -112,8 +105,6 @@ def _is_org(name: str) -> bool:
     return n in _ORGS or n.replace("-", "") in _ORGS or n.endswith(" team")
 
 
-# ---------- audit ----------
-
 _ARTIFACT_PATTERNS = [re.compile(p, re.I) for p in (
     r"^accessed[\s:]+", r"^generative ai usage", r"^retrieved[\s:]+",
     r"^see also", r"^\[?https?://")]
@@ -121,9 +112,9 @@ _URL_SOURCES = {"URL Check", "Wayback Machine"}
 
 
 def _author_issues(cited: list[str], found: list[str]) -> list[dict]:
-    cited = [a for a in cited if a and a.strip()]
+    cited = [a for a in cited if a and a.strip() and not _is_org(a)]
     found = [a for a in found if a and a.strip()]
-    if not cited or not found or any(_is_org(a) for a in cited + found):
+    if not cited or all(_is_org(a) for a in found):  # e.g. "OpenAI" as sole author
         return []
     missing = [a for a in cited if not _name_match(a, found)]
     if not missing:
@@ -148,24 +139,24 @@ def _record_issues(r, title: str) -> list[dict]:
 
 
 def _looks_like_paper(v: Verdict) -> bool:
-    return (len(v.title.split()) >= 5
-            and any(a and not _is_org(a) for a in v.cited_authors))
-
-
-# ---------- cross-check (DB author lists can be incomplete) ----------
+    return any(a and not _is_org(a) for a in v.cited_authors)
 
 def _same_title(a: str, b: str) -> bool:
     return fuzz.token_sort_ratio(a, b, processor=utils.default_process) >= 90
 
-
 def _http_json(url: str, headers: dict | None = None) -> dict | None:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "refcheck", **(headers or {})})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except Exception:
-        return None
-
+    req = urllib.request.Request(url, headers={"User-Agent": "refcheck", **(headers or {})})
+    for attempt in range(2):  # one retry on 429 (Semantic Scholar allows ~1 req/s)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt:
+                return None
+            time.sleep(1.5)
+        except Exception:
+            return None
+    return None
 
 def _openalex_authors(title: str, key: str) -> list[str]:
     params = {"search": title, "per-page": 3, **({"api_key": key} if key else {})}
@@ -175,7 +166,6 @@ def _openalex_authors(title: str, key: str) -> list[str]:
             return [a["author"]["display_name"] for a in w.get("authorships") or []
                     if (a.get("author") or {}).get("display_name")]
     return []
-
 
 def _s2_authors(title: str, key: str) -> list[str]:
     params = {"query": title, "limit": 3, "fields": "title,authors"}
@@ -204,8 +194,6 @@ def _merge_authors(found: list[str], extra: list[str]) -> list[str]:
     return out
 
 
-# ---------- verdict ----------
-
 @dataclass
 class Verdict:
     title: str
@@ -232,6 +220,7 @@ def _verdict(ref, r, *, openalex_key: str, s2_key: str, progress) -> Verdict:
             v.status = "url_ref"
             return v
         authors = _author_issues(v.cited_authors, v.found_authors)
+        cleared = False  # cross-check proved the cited authors are real
         if authors:
             extra = _cross_check(v.title, openalex_key=openalex_key, s2_key=s2_key)
             if extra:
@@ -239,7 +228,12 @@ def _verdict(ref, r, *, openalex_key: str, s2_key: str, progress) -> Verdict:
                 for names in extra.values():
                     v.found_authors = _merge_authors(v.found_authors, names)
                 authors = _author_issues(v.cited_authors, v.found_authors)
+                cleared = not authors
         v.issues = authors + _record_issues(r, v.title)
+        if r.status == "mismatch" and not authors and not cleared:
+            kind = r.mismatch_kind or "record"
+            v.issues.append({"code": f"{kind.upper()}_MISMATCH",
+                             "detail": f"cited {kind} differs from the {v.source} record"})
         v.status = "has_issues" if v.issues else "verified"
     elif ref.urls and not _looks_like_paper(v):
         v.status = "url_ref"
@@ -247,12 +241,9 @@ def _verdict(ref, r, *, openalex_key: str, s2_key: str, progress) -> Verdict:
     return v
 
 
-# ---------- main entry ----------
-
 ALL_DBS = ["CrossRef", "arXiv", "DBLP", "Semantic Scholar", "ACL Anthology",
            "Europe PMC", "PubMed", "DOI", "OpenAlex", "Open Library",
            "GovInfo", "IACR ePrint", "Standards"]
-
 
 def _cfg(disabled: list[str], *, s2_key: str, openalex_key: str,
          crossref_mailto: str) -> ValidatorConfig:
