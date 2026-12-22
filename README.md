@@ -1,47 +1,54 @@
-# Sift
+# Reference Checker
 
-Two pre-submission checks for academic papers, in one Streamlit app:
+A local web app that checks the references in a paper PDF. It flags:
 
-- **Reference checker** — flags hallucinated citations and wrong author names
-  in any PDF.
-- **LaTeX diff** — colored, strikethrough diff between two `.zip` versions of
-  a paper, with cite/ref numbers preserved from the old version.
+- citations that no database knows (possible hallucinations)
+- cited authors who are not on the real paper
+- DOI / arXiv ids that point to a different paper
+- retracted papers
 
-## Run locally
+Results are leads to verify, not proof. Built on
+[hallucinator](https://github.com/gianlucasb/hallucinator).
+
+## Run
 
 ```bash
 pip install -r requirements.txt
-OPENALEX_KEY=... S2_API_KEY=... streamlit run app.py
+cp .env.example .env    # optional: add API keys
+streamlit run app.py    # opens http://localhost:8501
 ```
 
-Both keys are optional but raise rate limits and unlock cross-checking.
+## Databases (recommended)
 
-## Offline databases (recommended)
+Offline copies of DBLP and the ACL Anthology make checks faster and avoid
+rate limits. Without them the app uses the online APIs.
 
-Drop `dblp.db` and/or `acl.db` into `databases/`. Sift auto-detects them.
-Without them, queries hit the public APIs and are slower / rate-limited.
+Download the prebuilt files (built December 2026) and unpack them into
+`databases/`:
+
+- [dblp.db.gz](https://drive.google.com/file/d/1SYRncLgIuzGizQG5ppmeF5ZfUWhvAZFu/view?usp=sharing) (1.4 GB, 3.0 GB unpacked)
+- [acl.db.gz](https://drive.google.com/file/d/1lVJcVk7dLELUOFUeNHv44Qtvq5twcMog/view?usp=sharing) (29 MB, 73 MB unpacked)
+
+```bash
+mkdir -p databases
+gunzip -c ~/Downloads/dblp.db.gz > databases/dblp.db
+gunzip -c ~/Downloads/acl.db.gz  > databases/acl.db
+```
+
+Or build fresh ones (needs `hallucinator-cli` 0.2.6 or newer):
 
 ```bash
 curl -sSf https://hallucinator.science/install-cli.sh | sh
-hallucinator-cli update-dblp databases/dblp.db   # ~2.5 GB, 20–30 min
-hallucinator-cli update-acl  databases/acl.db    # ~60 MB
+hallucinator-cli update-dblp databases/dblp.db   # ~5 min
+hallucinator-cli update-acl  databases/acl.db    # ~15 s
 ```
 
-## Layout
+## API keys
 
-```
-slate/
-├── app.py            # Streamlit entry, sidebar, tabs
-├── check_ref.py      # extract + validate + audit + cross-check
-├── diff.py           # zip extract + latexdiff + pdflatex pipeline
-├── databases/        # offline DB dumps
-├── requirements.txt
-└── README.md
-```
+All optional. Put them in `.env`, which git ignores.
 
-## Inspired from
-
-- [hallucinator](https://github.com/gianlucasb/hallucinator) — reference
-  validation across academic databases
-- [git-latexdiff-web](https://github.com/am009/git-latexdiff-web) and
-  [latexdiff.cn](https://latexdiff.cn/) — robust LaTeX diff
+| Variable          | Effect                                                                 |
+| ----------------- | ---------------------------------------------------------------------- |
+| `S2_API_KEY`      | Retries not-found refs on Semantic Scholar and uses it to cross-check authors. [Get a key](https://www.semanticscholar.org/product/api) |
+| `OPENALEX_KEY`    | Higher OpenAlex rate limits. [Get a key](https://openalex.org/settings/api) |
+| `CROSSREF_MAILTO` | Your email, for CrossRef's faster "polite" pool.                        |
